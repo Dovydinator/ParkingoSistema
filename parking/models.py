@@ -2,41 +2,41 @@ from django.db import models
 from django.contrib.auth.models import User
 from django.utils import timezone
 from django.utils.timezone import now
+from django.core.exceptions import ValidationError
 from datetime import timedelta
+
 
 class Reservation(models.Model):
     user = models.ForeignKey(User, on_delete=models.CASCADE)
     spot = models.ForeignKey('ParkingSpot', on_delete=models.CASCADE, related_name="reservations")
     start_time = models.DateField()
     end_time = models.DateField()
-    is_paid = models.BooleanField(default=False)  # Track payment status
+    is_paid = models.BooleanField(default=False)
 
     def __str__(self):
         return f"Reservation for {self.user.username} at spot {self.spot.spot_number} from {self.start_time} to {self.end_time}"
 
     @property
     def duration(self):
-        if self.start_time and self.end_time:  # Ensure both dates are set
+        if self.start_time and self.end_time:
             return (self.end_time - self.start_time).days + 1
-        return None  # Return None if either date is missing
-
+        return None
 
     def delete(self, *args, **kwargs):
-        # Free the spot on reservation deletion
-        if not self.spot.reservations.filter(end_time__gte=now()).exists():
-            self.spot.is_reserved = False
-            self.spot.save()
+        spot = self.spot
         super().delete(*args, **kwargs)
+        spot.release_if_expired()
         
     def check_payment_due(self):
         if not self.is_paid and self.payment_due_time and timezone.now() > self.payment_due_time:
-            self.delete()  # Cancel reservation if payment is overdue
+            self.delete()
+
 
 class ParkingLocation(models.Model):
     name = models.CharField(max_length=100)
     address = models.CharField(max_length=200, blank=True)
-    latitude = models.FloatField(null=True, blank=True)  # New field for latitude
-    longitude = models.FloatField(null=True, blank=True)  # New field for longitude
+    latitude = models.FloatField(null=True, blank=True)
+    longitude = models.FloatField(null=True, blank=True)
 
     def __str__(self):
         return self.name
@@ -72,24 +72,37 @@ class ParkingSpot(models.Model):
         ).exists()
 
     def reserve(self, user, start_time, end_time):
-        """Reserve a parking spot if available."""
-        if self.is_available(start_time, end_time) and self.is_approved:
-            reservation = Reservation.objects.create(
-                user=user,
-                spot=self,
-                start_time=start_time,
-                end_time=end_time
-            )
-            self.is_reserved = True
-            self.save()
-            return reservation
-        return None
+        if not self.is_approved:
+            raise ValidationError("Parking spot is not approved for reservations.")
+        
+        if not self.is_available(start_time, end_time):
+            raise ValidationError("Parking spot is not available for selected dates.")
+        
+        if end_time < start_time:
+            raise ValidationError("End date must be after start date.")
+        
+        reservation = Reservation.objects.create(
+            user=user,
+            spot=self,
+            start_time=start_time,
+            end_time=end_time
+        )
+        
+        self.mark_as_reserved()
+        
+        return reservation
+
+    def mark_as_reserved(self):
+        self.is_reserved = True
+        self.save()
+    
+    def mark_as_available(self):
+        self.is_reserved = False
+        self.save()
 
     def release_if_expired(self):
-        """Release the parking spot if no ongoing or future reservations exist."""
         if not self.reservations.filter(end_time__gte=now()).exists():
-            self.is_reserved = False
-            self.save()
+            self.mark_as_available()
 
     def __str__(self):
         rentable_status = " (Rentable)" if self.is_rentable else ""
@@ -97,9 +110,11 @@ class ParkingSpot(models.Model):
         return f"Spot {self.spot_number} at {self.location.name}{rentable_status}{approval_status}"
 
 class Review(models.Model):
+    RATING_CHOICES = [(i, str(i)) for i in range(1, 6)]
+    
     location = models.ForeignKey(ParkingLocation, related_name='reviews', on_delete=models.CASCADE)
     user = models.ForeignKey(User, on_delete=models.CASCADE)
-    rating = models.IntegerField(choices=[(1, '1'), (2, '2'), (3, '3'), (4, '4'), (5, '5')])
+    rating = models.IntegerField(choices=RATING_CHOICES)
     comment = models.TextField()
 
     def __str__(self):
